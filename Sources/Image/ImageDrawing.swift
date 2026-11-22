@@ -367,13 +367,15 @@ extension KingfisherWrapper where Base: KFCrossPlatformImage {
             // Next inBuffer should be the outButter of current iteration
             (inBuffer, outBuffer) = (outBuffer, inBuffer)
         }
+        // Each iteration swaps the buffers, so the last result is in `inputContext` after an even count.
+        let resultContext = iterations.isMultiple(of: 2) ? inputContext : outContext
         
         #if os(macOS)
-        let result = outContext.makeImage().flatMap {
+        let result = resultContext.makeImage().flatMap {
             fixedForRetinaPixel(cgImage: $0, to: size)
         }
         #else
-        let result = outContext.makeImage().flatMap {
+        let result = resultContext.makeImage().flatMap {
             KFCrossPlatformImage(cgImage: $0, scale: base.scale, orientation: base.imageOrientation)
         }
         #endif
@@ -403,7 +405,6 @@ extension KingfisherWrapper where Base: KFCrossPlatformImage {
             
             let strokeRect =  rect.insetBy(dx: border.lineWidth / 2, dy: border.lineWidth / 2)
             context.setStrokeColor(border.color.cgColor)
-            context.setAlpha(border.color.rgba.a)
             
             let line = pathForRoundCorner(
                 rect: strokeRect,
@@ -441,7 +442,7 @@ extension KingfisherWrapper where Base: KFCrossPlatformImage {
         return draw(to: rect.size, inverting: false) { context in
             #if os(macOS)
             base.draw(in: rect)
-            if fraction > 0 {
+            if fraction < 1 {
                 color.withAlphaComponent(1 - fraction).set()
                 rect.fill(using: .sourceAtop)
             }
