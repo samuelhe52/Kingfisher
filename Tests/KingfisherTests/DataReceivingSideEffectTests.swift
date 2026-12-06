@@ -25,6 +25,7 @@
 //  THE SOFTWARE.
 
 import XCTest
+import ImageIO
 @testable import Kingfisher
 
 class DataReceivingSideEffectTests: XCTestCase {
@@ -295,6 +296,99 @@ class DataReceivingSideEffectTests: XCTestCase {
         }
         waitForExpectations(timeout: 3, handler: nil)
     }
+
+    func testProgressiveJPEGKeepsUpdatingWhenNotFastestScan() throws {
+        let data = progressiveJPEGData()
+        let firstScan = try XCTUnwrap(data.range(of: Data(ImageFormat.JPEGMarker.SOS.bytes))).lowerBound
+
+        let progressive = ImageProgressive(isBlur: false, isFastestScan: false, scanInterval: 0)
+        let options = KingfisherParsedOptionsInfo([.progressiveJPEG(progressive)])
+        let callbacks = [SessionDataTask.TaskCallback(onCompleted: nil, options: options)]
+
+        let exp = expectation(description: #function)
+        exp.assertForOverFulfill = false
+        let provider = ImageProgressiveProvider(options: options) { _ in exp.fulfill() }!
+
+        // The first update holds no complete scan, so there is nothing to show yet. The update after it must still
+        // be decoded.
+        provider.update(data: data.prefix(firstScan + 2), with: callbacks)
+        provider.update(data: data, with: callbacks)
+        waitForExpectations(timeout: 3, handler: nil)
+    }
+
+    func testProgressiveImageIsNotSetAfterRetrievingCompletes() {
+        let data = progressiveJPEGData()
+        let url = testURLs[0]
+        stub(url, data: data)
+
+        // Holds the partial image until the retrieving completes, so that the progressive update always arrives late.
+        let processor = PartialDataHoldingProcessor(fullDataCount: data.count)
+        let progressive = ImageProgressive(isBlur: false, isFastestScan: true, scanInterval: 0)
+        let options = KingfisherParsedOptionsInfo([
+            .progressiveJPEG(progressive),
+            .processor(processor),
+            .processingQueue(.dispatch(DispatchQueue(label: #function, attributes: .concurrent))),
+            // This handler runs after the progressive provider has queued its update on the main queue. Waiting for the
+            // main queue here keeps the download from completing and removing its callbacks before that update reads
+            // them, so the partial image is always decoded.
+            .onDataReceived { _, _ in DispatchQueue.main.sync {} }
+        ])
+
+        let completed = LockIsolated(false)
+        let lateUpdate = expectation(description: "progressive image set after completion")
+        lateUpdate.isInverted = true
+        let exp = expectation(description: #function)
+
+        manager.retrieveImage(
+            with: .network(url),
+            options: options,
+            progressiveImageSetter: { _ in
+                if completed.value { lateUpdate.fulfill() }
+            },
+            completionHandler: { result in
+                XCTAssertNotNil(try? result.get())
+                completed.setValue(true)
+                processor.releasePartialData()
+                exp.fulfill()
+            }
+        )
+        wait(for: [exp], timeout: 3)
+        // Nothing reports that a dropped update is done, so give the released partial image a short window to reach
+        // the setter.
+        wait(for: [lateUpdate], timeout: 0.5)
+        XCTAssertTrue(processor.heldPartialData, "The partial image was never decoded, so nothing was tested.")
+    }
+
+    func testProgressiveJPEGKeepsUpdatingAfterUpdateWithoutCallbacks() {
+        let data = progressiveJPEGData()
+
+        for isFastestScan in [true, false] {
+            let progressive = ImageProgressive(isBlur: false, isFastestScan: isFastestScan, scanInterval: 0)
+            let options = KingfisherParsedOptionsInfo([.progressiveJPEG(progressive)])
+            let callbacks = [SessionDataTask.TaskCallback(onCompleted: nil, options: options)]
+
+            let exp = expectation(description: "\(#function) isFastestScan: \(isFastestScan)")
+            exp.assertForOverFulfill = false
+            let provider = ImageProgressiveProvider(options: options) { _ in exp.fulfill() }!
+
+            // The download task removes its callbacks when it completes, so an update can come with none. Nothing is
+            // decoded for it, but the update after it must still be decoded.
+            provider.update(data: data, with: [])
+            provider.update(data: data, with: callbacks)
+            wait(for: [exp], timeout: 3)
+        }
+    }
+
+    private func progressiveJPEGData() -> Data {
+        let data = NSMutableData()
+        let destination = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil)!
+        let properties = [
+            kCGImagePropertyJFIFDictionary: [kCGImagePropertyJFIFIsProgressive: true]
+        ] as CFDictionary
+        CGImageDestinationAddImage(destination, testImage.kf.cgImage!, properties)
+        CGImageDestinationFinalize(destination)
+        return data as Data
+    }
 }
 
 class DataReceivingStub: DataReceivingSideEffect, @unchecked Sendable {
@@ -302,5 +396,32 @@ class DataReceivingStub: DataReceivingSideEffect, @unchecked Sendable {
     var onShouldApply: () -> Bool = { return true }
     func onDataReceived(_ session: URLSession, task: SessionDataTask, data: Data) {
         self.called.setValue(true)
+    }
+}
+
+/// Passes images through, but holds data shorter than the full image until `releasePartialData()` is called.
+final class PartialDataHoldingProcessor: ImageProcessor, @unchecked Sendable {
+    let identifier = "com.onevcat.KingfisherTests.PartialDataHoldingProcessor"
+    private let fullDataCount: Int
+    private let partialDataGate = DispatchGroup()
+    private let _heldPartialData = LockIsolated(false)
+
+    var heldPartialData: Bool { _heldPartialData.value }
+
+    init(fullDataCount: Int) {
+        self.fullDataCount = fullDataCount
+        partialDataGate.enter()
+    }
+
+    func releasePartialData() {
+        partialDataGate.leave()
+    }
+
+    func process(item: ImageProcessItem, options: KingfisherParsedOptionsInfo) -> KFCrossPlatformImage? {
+        if case .data(let data) = item, data.count < fullDataCount {
+            _heldPartialData.setValue(true)
+            _ = partialDataGate.wait(timeout: .now() + 3)
+        }
+        return DefaultImageProcessor.default.process(item: item, options: options)
     }
 }
