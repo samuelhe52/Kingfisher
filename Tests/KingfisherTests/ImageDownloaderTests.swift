@@ -697,6 +697,35 @@ class ImageDownloaderTests: XCTestCase {
         waitForExpectations(timeout: 3, handler: nil)
     }
     
+    // https://github.com/onevcat/Kingfisher/issues/2662
+    func testAppendToTaskRemovedByCancellingFails() throws {
+        let url = testURLs[0]
+        _ = heldStub(url, data: testImageData)
+
+        let downloadTask = downloader.downloadImage(with: url) { _ in }
+        let sessionTask = try XCTUnwrap(downloader.sessionDelegate.task(for: url))
+        downloadTask.cancel()
+
+        let callback = SessionDataTask.TaskCallback(onCompleted: nil, options: KingfisherParsedOptionsInfo(nil))
+        XCTAssertNil(downloader.sessionDelegate.append(sessionTask, callback: callback))
+    }
+
+    // https://github.com/onevcat/Kingfisher/issues/2662
+    func testDownloadJoiningWhileLastCallbackIsCancelledCompletes() {
+        let urls = (0..<1000).map { URL(string: "https://example.com/join-while-cancelling-\($0).png")! }
+        let stubs = urls.map { heldStub($0, data: testImageData) }
+        let exp = expectation(description: #function)
+        exp.expectedFulfillmentCount = urls.count
+
+        DispatchQueue.concurrentPerform(iterations: urls.count) { index in
+            let first = downloader.downloadImage(with: urls[index]) { _ in }
+            DispatchQueue.global().async { first.cancel() }
+            downloader.downloadImage(with: urls[index]) { _ in exp.fulfill() }
+        }
+        stubs.forEach { $0.release() }
+        wait(for: [exp], timeout: 15)
+    }
+
     func testDownloadTaskNilWithNilURL() {
         let modifier = URLModifier(url: nil)
         let downloadTask = downloader.downloadImage(with: URL(string: "url")!, options: [.requestModifier(modifier)])
@@ -758,6 +787,59 @@ class ImageDownloaderTests: XCTestCase {
         waitForExpectations(timeout: 3, handler: nil)
     }
     
+    func testSharedDownloadRespectsMainProcessingQueue() {
+        let url = testURLs[0]
+        let stub = heldStub(url, data: testImageData)
+        let completed = expectation(description: #function)
+        completed.expectedFulfillmentCount = 2
+
+        downloader.downloadImage(with: url) { result in
+            XCTAssertNotNil(result.value)
+            completed.fulfill()
+        }
+
+        let processor = QueueCheckingProcessor {
+            XCTAssertTrue(Thread.isMainThread)
+        }
+        let options: KingfisherOptionsInfo = [.processor(processor), .processingQueue(.mainCurrentOrAsync)]
+        downloader.downloadImage(with: url, options: options) { result in
+            XCTAssertNotNil(result.value)
+            completed.fulfill()
+        }
+
+        stub.release()
+        waitForExpectations(timeout: 3)
+        XCTAssertEqual(stub.requestCount, 1)
+    }
+
+    func testSharedDownloadReusesProcessingOnlyOnTheSameQueue() {
+        let url = testURLs[0]
+        let stub = heldStub(url, data: testImageData)
+        let completed = expectation(description: #function)
+        completed.expectedFulfillmentCount = 3
+
+        let first = OperationQueue()
+        let second = OperationQueue()
+        let processedOn = LockIsolated<[OperationQueue?]>([])
+        let processor = QueueCheckingProcessor {
+            processedOn.withValue { $0.append(OperationQueue.current) }
+        }
+        for queue in [first, second, first] {
+            let options: KingfisherOptionsInfo = [.processor(processor), .processingQueue(.operationQueue(queue))]
+            downloader.downloadImage(with: url, options: options) { result in
+                XCTAssertNotNil(result.value)
+                completed.fulfill()
+            }
+        }
+
+        stub.release()
+        waitForExpectations(timeout: 3)
+        XCTAssertEqual(stub.requestCount, 1)
+        XCTAssertEqual(processedOn.value.count, 2)
+        XCTAssertTrue(processedOn.value.contains(first))
+        XCTAssertTrue(processedOn.value.contains(second))
+    }
+
     func testDownloadedDataCouldBeModified() {
         let exp = expectation(description: #function)
         
@@ -1283,5 +1365,15 @@ final class AsyncURLModifier: AsyncImageDownloadRequestModifier {
         // Simulate an async action
         try? await Task.sleep(nanoseconds: 1_000_000)
         return r
+    }
+}
+
+private struct QueueCheckingProcessor: ImageProcessor {
+    let identifier = "queue-check"
+    let onProcess: @Sendable () -> Void
+
+    func process(item: ImageProcessItem, options: KingfisherParsedOptionsInfo) -> KFCrossPlatformImage? {
+        onProcess()
+        return DefaultImageProcessor.default.process(item: item, options: options)
     }
 }
