@@ -152,6 +152,37 @@ class ImageProcessorTests: XCTestCase {
         #endif
     }
 
+    func testRoundCornerProcessorIdentifierUsesColorComponents() {
+        func identifier(_ color: KFCrossPlatformColor?) -> String {
+            RoundCornerImageProcessor(cornerRadius: 5, backgroundColor: color).identifier
+        }
+        let prefix = "com.onevcat.Kingfisher.RoundCornerImageProcessor(5.0)"
+        let red = KFCrossPlatformColor(red: 1, green: 0, blue: 0, alpha: 1)
+        let blue = KFCrossPlatformColor(red: 0, green: 0, blue: 1, alpha: 1)
+        XCTAssertEqual(identifier(nil), prefix)
+        XCTAssertEqual(identifier(red), prefix + "_(1.0,0.0,0.0,1.0)")
+
+        #if !os(watchOS)
+        // The description of a dynamic color has a memory address or a UUID, and no components. Equal dynamic colors
+        // must share an identifier, and it must differ between light and dark mode.
+        #if os(macOS)
+        let colors = (0..<2).map { _ in NSColor(name: nil) { $0.name == .darkAqua ? blue : red } }
+        func perform(inDarkMode: Bool, _ actions: () -> Void) {
+            NSAppearance(named: inDarkMode ? .darkAqua : .aqua)!.performAsCurrentDrawingAppearance(actions)
+        }
+        #else
+        let colors = (0..<2).map { _ in UIColor { $0.userInterfaceStyle == .dark ? blue : red } }
+        func perform(inDarkMode: Bool, _ actions: () -> Void) {
+            UITraitCollection(userInterfaceStyle: inDarkMode ? .dark : .light).performAsCurrent(actions)
+        }
+        #endif
+        for color in colors {
+            perform(inDarkMode: false) { XCTAssertEqual(identifier(color), prefix + "_(1.0,0.0,0.0,1.0)") }
+            perform(inDarkMode: true) { XCTAssertEqual(identifier(color), prefix + "_(0.0,0.0,1.0,1.0)") }
+        }
+        #endif
+    }
+
     func testRoundCornerProcessorUsesInputSizeBeforeScaling() throws {
         let options = KingfisherParsedOptionsInfo([.scaleFactor(2)])
         let processor = RoundCornerImageProcessor(cornerRadius: 5)
@@ -161,6 +192,22 @@ class ImageProcessorTests: XCTestCase {
         #if !os(macOS)
         XCTAssertEqual(result.kf.scale, 2)
         #endif
+    }
+
+    func testAspectFitProducesCroppableImageForExtremeAspectRatio() throws {
+        let red: [UInt8] = [255, 0, 0, 255]
+        let image = KFCrossPlatformImage.fromPixels(Array(repeating: [red], count: 10_000))
+        let options = KingfisherParsedOptionsInfo(nil)
+        let resize = ResizingImageProcessor(referenceSize: CGSize(width: 300, height: 300), mode: .aspectFit)
+
+        let resized = try XCTUnwrap(resize.process(item: .image(image), options: options))
+        _ = try XCTUnwrap(resized.kf.cgImage)
+        XCTAssertEqual(resized.size, CGSize(width: 1, height: 300))
+
+        let crop = CroppingImageProcessor(size: CGSize(width: 1, height: 100))
+        let cropped = try XCTUnwrap(crop.process(item: .image(resized), options: options))
+        XCTAssertEqual(cropped.size, CGSize(width: 1, height: 100))
+        XCTAssertEqual(cropped.rgbaPixel(x: 0, y: 50), red)
     }
 
     // Issue 2097. https://github.com/onevcat/Kingfisher/issues/2097

@@ -232,6 +232,13 @@ open class AnimatedImageView: KFCrossPlatformImageView {
     // MARK: - Override
     @MainActor
     override open var image: KFCrossPlatformImage? {
+        willSet {
+            // Stop before `UIImageView` gets an image without frames. It does not apply the orientation of a new image
+            // while `isAnimating` is `true`.
+            if isDisplayLinkInitialized, newValue?.kf.frameSource == nil {
+                stopAnimating()
+            }
+        }
         didSet {
             if image != oldValue {
                 reset()
@@ -1171,7 +1178,8 @@ extension AnimatedImageView.Animator {
         guard targetSize.width > 0, targetSize.height > 0 else { return .pending }
 
         let drawnSize = fillsTarget ? imageSize.kf.filling(targetSize) : imageSize.kf.constrained(targetSize)
-        guard drawnSize.width < imageSize.width, drawnSize.height < imageSize.height else { return .original }
+        // The long side can still shrink when the short side is already one pixel.
+        guard drawnSize.width < imageSize.width || drawnSize.height < imageSize.height else { return .original }
         return .limited(CGSize(width: max(drawnSize.width, 1), height: max(drawnSize.height, 1)))
     }
 
